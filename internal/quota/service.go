@@ -67,8 +67,19 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (*ReserveResu
 	dateStr := s.clock.Now().Format("2006-01-02")
 	limit := s.limitFor(req.QuotaType)
 
-	reserved, quotaID := s.reserveWithRetry(ctx, req.QuotaType, dateStr, limit, req.Amount, 25)
+	reserved, quotaID, err := s.reserveWithRetry(ctx, req.QuotaType, dateStr, limit, req.Amount, 25)
+	if err != nil {
+		// The quota store is unavailable (read/write failure or unrecoverable
+		// optimistic-lock contention). Surface this as a service-level fault so
+		// the dispatcher can distinguish a transient outage from genuine
+		// capacity exhaustion rather than misreading a system failure as a
+		// normal backpressure signal.
+		return nil, apperr.Wrap(apperr.CodeUnavailable, "quota reserve unavailable", err)
+	}
 	if !reserved {
+		// Genuine capacity exhaustion: a read succeeded and confirmed the
+		// remaining quota is below the requested amount. This stays a
+		// legitimate business rejection, not a system fault.
 		q, _ := s.quotas.GetOrCreateQuota(ctx, req.QuotaType, dateStr, limit)
 		available := 0
 		if q != nil {
@@ -111,24 +122,45 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (*ReserveResu
 	}, nil
 }
 
-func (s *Service) reserveWithRetry(ctx context.Context, qt domain.QuotaType, dateStr string, limit, amount, maxRetries int) (bool, string) {
+// reserveWithRetry attempts an optimistic-lock reserve loop. It returns three
+// distinct outcomes so the caller can tell a real outage from real exhaustion:
+//   - reserved=true, nil error: the reservation succeeded (quotaID populated).
+//   - reserved=false, nil error: the quota read succeeded but available capacity
+//     is genuinely below the requested amount (legitimate business rejection).
+//   - reserved=false, non-nil error: the quota store was unavailable (a read or
+//     write failed) or optimistic-lock contention could not be resolved. This
+//     must NOT be reported as capacity exhaustion.
+func (s *Service) reserveWithRetry(ctx context.Context, qt domain.QuotaType, dateStr string, limit, amount, maxRetries int) (bool, string, error) {
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		q, err := s.quotas.GetOrCreateQuota(ctx, qt, dateStr, limit)
 		if err != nil {
-			return false, ""
+			return false, "", apperr.Wrap(apperr.CodeUnavailable, "quota read failed", err)
 		}
 		if q.Available() < amount {
-			return false, q.ID
+			return false, q.ID, nil
 		}
 		affected, err := s.quotas.ReserveQuota(ctx, q.ID, amount, q.Version)
 		if err != nil {
-			return false, q.ID
+			return false, q.ID, apperr.Wrap(apperr.CodeUnavailable, "quota write failed", err)
 		}
 		if affected > 0 {
-			return true, q.ID
+			return true, q.ID, nil
 		}
+		// affected == 0: optimistic-lock conflict (version bumped by a
+		// concurrent writer). Retry by re-reading the current version.
 	}
-	return false, ""
+	// Exhausted retries on persistent contention. Re-read once to classify:
+	// if the store is now reachable we report genuine exhaustion; if it is
+	// still failing we report an outage so the dispatcher does not mistake a
+	// system fault for capacity shortage.
+	q, err := s.quotas.GetOrCreateQuota(ctx, qt, dateStr, limit)
+	if err != nil {
+		return false, "", apperr.Wrap(apperr.CodeUnavailable, "quota read failed", err)
+	}
+	if q.Available() < amount {
+		return false, q.ID, nil
+	}
+	return false, q.ID, apperr.New(apperr.CodeUnavailable, "quota reserve contention unresolved")
 }
 
 func waitForContention(ctx context.Context, attempt int) error {
